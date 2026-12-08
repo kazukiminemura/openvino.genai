@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <openvino/opsets/opset13.hpp>
+#include <string_view>
 
 #include "utils.hpp"
 
@@ -96,36 +97,49 @@ nlohmann::json read_json(const std::filesystem::path& path) {
     return nlohmann::json::parse(input);
 }
 
-std::shared_ptr<ov::Model> stateful_readout(const std::shared_ptr<ov::Model>& graph) {
+std::shared_ptr<ov::Model> stateful_readout(ov::Core& core, const std::filesystem::path& folder, size_t groups) {
     namespace ops = ov::opset13;
-    const auto inputs = graph->get_parameters();
-    const auto outputs = graph->get_results();
+    const auto first = core.read_model(folder / "text_0.xml");
+    const auto shared = first->get_parameters();
     const auto past = std::make_shared<ops::Parameter>(ov::element::i64, ov::Shape{1});
     const auto zero = ops::Constant::create(ov::element::i64, {1}, {0});
     const auto one = ops::Constant::create(ov::element::i64, {1}, {1});
     const auto time_axis = ops::Constant::create(ov::element::i64, {1}, {3});
     ov::SinkVector updates;
-    for (size_t i = 0; i < 2; ++i) {
-        const auto& cache = inputs[i + 3];
-        const auto shape = cache->get_partial_shape();
-        ov::Shape empty;
-        for (size_t dimension = 0; dimension < 5; ++dimension) {
-            empty.push_back(dimension == 3 ? 0 : shape[dimension].get_length());
+    ov::Output<ov::Node> hidden = shared[0]->output(0);
+    for (size_t group = 0; group < groups; ++group) {
+        const auto graph = group == 0 ? first : core.read_model(folder / ("text_" + std::to_string(group) + ".xml"));
+        const auto inputs = graph->get_parameters();
+        const auto outputs = graph->get_results();
+        if (group > 0) {
+            inputs[0]->output(0).replace(hidden);
+            inputs[1]->output(0).replace(shared[1]->output(0));
+            inputs[2]->output(0).replace(shared[2]->output(0));
         }
-        const auto type = cache->get_element_type();
-        const auto state = std::make_shared<ov::op::util::Variable>(
-            ov::op::util::VariableInfo{shape, type, "photon_readout_" + std::to_string(i)});
-        const auto initial = ops::Constant::create(type, empty, {0.0f});
-        const auto saved = std::make_shared<ops::ReadValue>(initial, state);
-        // History replay retains only the prompt prefix before appending recomputed tokens.
-        const auto prefix = std::make_shared<ops::Slice>(saved, zero, past, one, time_axis);
-        cache->output(0).replace(prefix->output(0));
-        const auto next = std::make_shared<ops::Concat>(ov::OutputVector{prefix, outputs[i + 1]->input_value(0)}, 3);
-        updates.push_back(std::make_shared<ops::Assign>(next, state));
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& cache = inputs[i + 3];
+            const auto shape = cache->get_partial_shape();
+            ov::Shape empty;
+            for (size_t dimension = 0; dimension < 5; ++dimension) {
+                empty.push_back(dimension == 3 ? 0 : shape[dimension].get_length());
+            }
+            const auto type = cache->get_element_type();
+            const auto state = std::make_shared<ov::op::util::Variable>(
+                ov::op::util::VariableInfo{shape, type, "photon_readout_" + std::to_string(group * 2 + i)});
+            const auto initial = ops::Constant::create(type, empty, {0.0f});
+            const auto saved = std::make_shared<ops::ReadValue>(initial, state);
+            // History replay retains only the prompt prefix before appending recomputed tokens.
+            const auto prefix = std::make_shared<ops::Slice>(saved, zero, past, one, time_axis);
+            cache->output(0).replace(prefix->output(0));
+            const auto next =
+                std::make_shared<ops::Concat>(ov::OutputVector{prefix, outputs[i + 1]->input_value(0)}, 3);
+            updates.push_back(std::make_shared<ops::Assign>(next, state));
+        }
+        hidden = outputs[0]->input_value(0);
     }
-    return std::make_shared<ov::Model>(ov::ResultVector{outputs[0]},
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ops::Result>(hidden)},
                                        updates,
-                                       ov::ParameterVector{inputs[0], inputs[1], inputs[2], past},
+                                       ov::ParameterVector{shared[0], shared[1], shared[2], past},
                                        "photon_readout");
 }
 
@@ -234,8 +248,7 @@ public:
                 options.at(ov::hint::inference_precision.name()).as<ov::element::Type>() == ov::element::f16) {
                 try {
                     m_device_readout =
-                        core.compile_model(stateful_readout(core.read_model(folder / "text_0.xml")), device, options)
-                            .create_infer_request();
+                        core.compile_model(stateful_readout(core, folder, m_layers.size()), device, options);
                 } catch (const ov::Exception&) {
                     // Fall back to explicit KV inputs on GPU plugins without this stateful graph.
                 }
@@ -276,7 +289,22 @@ public:
         if (!audio.empty()) {
             const auto encoded = encode(audio);
             const auto context = prompt(encoded);
-            const auto tokens = decode(context, pool(encoded), generation.get_max_new_tokens(context.get_shape()[1]));
+            const auto acoustic = pool(encoded);
+            const auto limit = generation.get_max_new_tokens(context.get_shape()[1]);
+            std::vector<int64_t> tokens;
+            try {
+                tokens = decode(context, acoustic, limit, results.perf_metrics.raw_metrics.m_new_token_times);
+            } catch (const ov::Exception& error) {
+                const std::string_view message{error.what()};
+                if (!m_device_readout ||
+                    message.find("variable.get_layout() == instance.get_output_layout()") == std::string_view::npos) {
+                    throw;
+                }
+                // Invalidate the failed stateful optimization. The stateless GPU stacks can replay the same input.
+                m_device_readout = {};
+                results.perf_metrics.raw_metrics.m_new_token_times.clear();
+                tokens = decode(context, acoustic, limit, results.perf_metrics.raw_metrics.m_new_token_times);
+            }
             transcript = tokens.empty() ? std::string{} : strip(m_tokenizer.decode(tokens));
             const std::string marker = "<asr_text>";
             const auto separator = transcript.find(marker);
@@ -296,11 +324,14 @@ public:
             }
             streamer->end();
         }
+        auto& raw = results.perf_metrics.raw_metrics;
+        raw.m_batch_sizes.assign(raw.m_new_token_times.size(), 1);
         results.texts.push_back(std::move(transcript));
         results.languages.push_back(std::move(language));
         results.scores.push_back(0.0f);
         results.perf_metrics.raw_metrics.generate_durations.emplace_back(
             PerfMetrics::get_microsec(std::chrono::steady_clock::now() - started));
+        results.perf_metrics.evaluate_statistics(started);
         return results;
     }
 
@@ -309,7 +340,8 @@ private:
     Stage m_features;
     std::map<std::string, Stage> m_graphs;
     std::vector<Stage> m_layers, m_converters;
-    Stage m_device_readout, m_finish;
+    ov::CompiledModel m_device_readout;
+    Stage m_finish;
     std::shared_ptr<ov::Model> m_constants;
     ov::Tensor m_start, m_gain;
 
@@ -335,8 +367,15 @@ private:
     ov::Tensor prompt(const ov::Tensor& audio);
     ov::Tensor pool(const ov::Tensor& audio) const;
     ov::Tensor stack(size_t group, const ov::Tensor& hidden, size_t position, Cache& cache);
-    ov::Tensor apply_readout(const ov::Tensor& hidden, size_t position, size_t past, Cache& cache);
-    std::vector<int64_t> decode(const ov::Tensor& prompt, const ov::Tensor& acoustic, size_t limit);
+    ov::Tensor apply_readout(const ov::Tensor& hidden,
+                             size_t position,
+                             size_t past,
+                             Cache& cache,
+                             Stage& device_readout);
+    std::vector<int64_t> decode(const ov::Tensor& prompt,
+                                const ov::Tensor& acoustic,
+                                size_t limit,
+                                std::vector<TimePoint>& token_times);
 };
 
 ov::Tensor PhotonASR::encode(const std::vector<float>& samples) {
@@ -470,33 +509,37 @@ ov::Tensor PhotonASR::stack(size_t group, const ov::Tensor& hidden, size_t offse
     return result;
 }
 
-ov::Tensor PhotonASR::apply_readout(const ov::Tensor& hidden, size_t position, size_t past, Cache& cache) {
-    auto output = hidden;
-    size_t group = 0;
-    if (m_device_readout) {
+ov::Tensor PhotonASR::apply_readout(const ov::Tensor& hidden,
+                                    size_t position,
+                                    size_t past,
+                                    Cache& cache,
+                                    Stage& device_readout) {
+    if (device_readout) {
         const auto [positions, mask] = attention_inputs(hidden.get_shape()[1], position, past);
         ov::Tensor prefix(ov::element::i64, {1});
         prefix.data<int64_t>()[0] = static_cast<int64_t>(past);
-        output = infer(m_device_readout, {hidden, positions, mask, prefix});
-        ++group;
+        return infer(device_readout, {hidden, positions, mask, prefix});
     }
-    for (; group < m_layers.size(); ++group) {
+    auto output = hidden;
+    for (size_t group = 0; group < m_layers.size(); ++group) {
         output = stack(group, output, position, cache);
     }
     return output;
 }
 
-std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt, const ov::Tensor& acoustic, size_t limit) {
+std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt,
+                                       const ov::Tensor& acoustic,
+                                       size_t limit,
+                                       std::vector<TimePoint>& token_times) {
     const size_t depth = m_config.chunks.size();
     const size_t prompt_length = prompt.get_shape()[1];
     const size_t acoustic_length = acoustic.get_shape()[1];
     const auto anchor = last(prompt);
     const auto prefill = sequence(prompt, 0, prompt_length - 1);
     Cache readout, local, upper;
-    if (m_device_readout) {
-        m_device_readout.reset_state();
-    }
-    apply_readout(prefill, 0, 0, readout);
+    // GPU variable layouts belong to an inference request. Start each preview or final with a fresh one.
+    auto device_readout = m_device_readout ? m_device_readout.create_infer_request() : Stage{};
+    apply_readout(prefill, 0, 0, readout, device_readout);
     size_t readout_length = prompt_length - 1;
 
     const ov::Tensor empty(ov::element::f32, {1, 0, anchor.get_shape()[2]});
@@ -547,7 +590,7 @@ std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt, const ov::Tenso
         }
         const size_t absolute = prompt_length + step - hidden.get_shape()[1];
         const auto query_length = hidden.get_shape()[1];
-        hidden = apply_readout(hidden, absolute, readout_length, readout);
+        hidden = apply_readout(hidden, absolute, readout_length, readout, device_readout);
         readout_length += query_length;
         const auto ids = m_finish ? infer(m_finish, {hidden}) : infer(m_graphs.at("readout"), {hidden});
         const auto token = ids.data<int64_t>()[0];
@@ -555,6 +598,7 @@ std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt, const ov::Tenso
             break;
         }
         tokens.push_back(token);
+        token_times.push_back(std::chrono::steady_clock::now());
         if (step + 1 == limit) {
             break;
         }

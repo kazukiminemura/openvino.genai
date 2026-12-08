@@ -89,8 +89,8 @@ print(result.texts[0])
 
 Pass a mono sequence of normalized float audio samples at 16 kHz. This implementation
 supports greedy transcription with automatic language detection on CPU and GPU.
-The GPU path combines token selection with embedding and keeps the first readout
-group's KV state in OpenVINO on compatible INT4 exports. The decoder follows the
+The GPU path combines token selection with embedding and runs the readout
+groups in one inference request, keeping their KV state on device for compatible INT4 exports. The decoder follows the
 Apache-2.0 [AcousticPhotonASR-Japanese](https://huggingface.co/SegmentfaultAI/AcousticPhotonASR-Japanese)
 architecture.
 ## Supported Generative AI Scenarios
