@@ -64,6 +64,35 @@ Explore blogs to setup your first hands-on experience with OpenVINO GenAI:
     print(pipe.generate("What is OpenVINO?", max_new_tokens=100))
     ```
 
+## AcousticPhotonASR
+
+This fork supports the AcousticPhotonASR split IR used by Photon ASR Demo. Build the
+fork with its Python bindings and use the matching OpenVINO 2026.5 Runtime and Tokenizers.
+Prepare an existing format-1 Photon IR directory once:
+
+```sh
+python -m pip install "openvino==2026.5.0" "openvino-tokenizers==2026.5.0.0" "transformers>=4.57,<5" numpy
+python tools/prepare_photon_asr.py /path/to/photon_gguf_ir_int4
+```
+
+The preparation tool uses the existing tokenizer JSON and model constants to generate
+OpenVINO IR sidecars in the same directory. It reads the original audio and
+decoder graphs in place. At inference time the C++ pipeline uses OpenVINO Runtime
+and Tokenizers, with the log-mel preprocessing graph on CPU. The Python bindings expose the pipeline as follows.
+```python
+import openvino_genai
+
+pipe = openvino_genai.ASRPipeline("/path/to/photon_gguf_ir_int4", "GPU")
+result = pipe.generate(samples_16khz_mono, max_new_tokens=96)
+print(result.texts[0])
+```
+
+Pass a mono sequence of normalized float audio samples at 16 kHz. This implementation
+supports greedy transcription with automatic language detection on CPU and GPU.
+The GPU path combines token selection with embedding and keeps the first readout
+group's KV state in OpenVINO on compatible INT4 exports. The decoder follows the
+Apache-2.0 [AcousticPhotonASR-Japanese](https://huggingface.co/SegmentfaultAI/AcousticPhotonASR-Japanese)
+architecture.
 ## Supported Generative AI Scenarios
 
 OpenVINO™ GenAI library provides very lightweight C++, Python, and Node.js APIs to run the following Generative AI Scenarios:
