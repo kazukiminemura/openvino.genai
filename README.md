@@ -64,6 +64,41 @@ Explore blogs to setup your first hands-on experience with OpenVINO GenAI:
     print(pipe.generate("What is OpenVINO?", max_new_tokens=100))
     ```
 
+## Qwen3-1.7B-PHOTON text generation
+
+Use Python 3.11 and an account with access to
+[`SegmentfaultAI/Qwen3-1.7B-PHOTON`](https://huggingface.co/SegmentfaultAI/Qwen3-1.7B-PHOTON)
+for the initial download. The tool loads the checkpoint's custom Python code
+from a pinned revision.
+
+```sh
+python -m pip install "openvino-genai==2026.2.0.0" "openvino-tokenizers==2026.2.0.0" "torch==2.8.0" "transformers==4.57.6"
+python tools/qwen3_photon.py export build-photon-genai
+python tools/qwen3_photon.py generate build-photon-genai "日本の首都はどこですか？" --max-new-tokens 32
+```
+
+Load the exported directory directly with the GenAI Python API:
+
+```python
+import openvino_genai
+
+pipe = openvino_genai.LLMPipeline("build-photon-genai", "CPU", ATTENTION_BACKEND="SDPA")
+prompt = pipe.get_tokenizer().apply_chat_template(
+    [{"role": "user", "content": "日本の首都はどこですか？"}],
+    add_generation_prompt=True, extra_context={"enable_thinking": False},
+)
+print(pipe.generate(prompt, apply_chat_template=False, max_new_tokens=32, do_sample=False))
+```
+
+This export supports a single prompt with batch size one and greedy decoding.
+GenAI manages tokenization, sampling and stopping. The model stores the token
+history and recomputes the full-prefix PHOTON hierarchy at each step.
+To run the model author's recursive greedy decoder with PyTorch, use
+`python tools/qwen3_photon.py recursive "日本の首都はどこですか？"`.
+The two decoding algorithms can produce different continuations.
+The published checkpoint is a warm start with untrained hierarchy projections
+and may generate incoherent text.
+
 ## AcousticPhotonASR
 
 This fork supports the AcousticPhotonASR split IR used by Photon ASR Demo. Build the
