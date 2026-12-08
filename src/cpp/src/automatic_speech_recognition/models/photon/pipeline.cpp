@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -366,7 +367,7 @@ private:
     ov::Tensor encode(const std::vector<float>& audio);
     ov::Tensor prompt(const ov::Tensor& audio);
     ov::Tensor pool(const ov::Tensor& audio) const;
-    ov::Tensor stack(size_t group, const ov::Tensor& hidden, size_t position, Cache& cache);
+    ov::Tensor stack(size_t group, const ov::Tensor& hidden, size_t position, Cache& cache, Stage& stage);
     ov::Tensor apply_readout(const ov::Tensor& hidden,
                              size_t position,
                              size_t past,
@@ -493,7 +494,7 @@ std::pair<ov::Tensor, ov::Tensor> attention_inputs(size_t length, size_t positio
     return {positions, mask};
 }
 
-ov::Tensor PhotonASR::stack(size_t group, const ov::Tensor& hidden, size_t offset, Cache& cache) {
+ov::Tensor PhotonASR::stack(size_t group, const ov::Tensor& hidden, size_t offset, Cache& cache, Stage& stage) {
     auto it = cache.find(group);
     if (it == cache.end()) {
         const ov::Shape shape{m_config.layers[group], 1, m_config.heads, 0, m_config.head_dim};
@@ -503,7 +504,6 @@ ov::Tensor PhotonASR::stack(size_t group, const ov::Tensor& hidden, size_t offse
     const auto length = hidden.get_shape()[1];
     const auto past = states[0].get_shape()[3];
     const auto [positions, mask] = attention_inputs(length, offset, past);
-    auto& stage = m_layers[group];
     auto result = infer(stage, {hidden, positions, mask, states[0], states[1]});
     states = {join_kv(states[0], stage.get_output_tensor(1)), join_kv(states[1], stage.get_output_tensor(2))};
     return result;
@@ -522,7 +522,7 @@ ov::Tensor PhotonASR::apply_readout(const ov::Tensor& hidden,
     }
     auto output = hidden;
     for (size_t group = 0; group < m_layers.size(); ++group) {
-        output = stack(group, output, position, cache);
+        output = stack(group, output, position, cache, m_layers[group]);
     }
     return output;
 }
@@ -536,7 +536,7 @@ std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt,
     const size_t acoustic_length = acoustic.get_shape()[1];
     const auto anchor = last(prompt);
     const auto prefill = sequence(prompt, 0, prompt_length - 1);
-    Cache readout, local, upper;
+    Cache readout, upper;
     // GPU variable layouts belong to an inference request. Start each preview or final with a fresh one.
     auto device_readout = m_device_readout ? m_device_readout.create_infer_request() : Stage{};
     apply_readout(prefill, 0, 0, readout, device_readout);
@@ -547,27 +547,115 @@ std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt,
     auto summary = empty;
     auto consumed = anchor;
     std::vector<ov::Tensor> pending(depth, empty), reconstructed(depth), recent;
-    pending[0] = anchor;
-    size_t dirty = depth - 1;
-    size_t completed = 0;
-    std::vector<int64_t> tokens;
-    for (size_t step = 0; step < limit; ++step) {
-        auto prediction = dirty + 1 == depth ? context : reconstructed[dirty + 1];
-        for (size_t level = dirty + 1; level-- > 0;) {
-            const size_t group = 2 * depth - 1 - level;
-            const auto state = local.find(group);
-            const size_t past = state == local.end() ? 0 : state->second[0].get_shape()[3];
+    // At a leaf boundary the parent consumes its own reconstruction. It does not
+    // consume the final token of the previous leaf. Its next conditioned leaf
+    // prefix can therefore run alongside the current leaf's autoregressive steps.
+    const size_t leaf_group = 2 * depth - 1;
+    auto reconstruct =
+        [&](size_t level, const ov::Tensor& parent, const ov::Tensor& children, Cache& cache, Stage& request) {
+            const size_t group = leaf_group - level;
+            const auto state = cache.find(group);
+            const size_t past = state == cache.end() ? 0 : state->second[0].get_shape()[3];
             ov::Tensor current;
             if (past > acoustic_length) {
-                current = last(pending[level]);
+                current = last(children);
             } else {
-                const auto condition = infer(m_converters[level], {prediction});
-                current = past ? join({condition, pending[level]}) : join({acoustic, condition, pending[level]});
+                const auto condition = infer(m_converters[level], {parent});
+                current = past ? join({condition, children}) : join({acoustic, condition, children});
             }
-            prediction = last(stack(group, current, past, local));
-            reconstructed[level] = prediction;
+            return last(stack(group, current, past, cache, request));
+        };
+    auto trim = [&](KV& states) {
+        for (auto& state : states) {
+            state = kv_range(state, 0, acoustic_length);
         }
+    };
 
+    Cache parents;
+    size_t completed = 0;
+    // The readout on the foreground thread also uses m_layers on the stateless path.
+    std::map<size_t, Stage> background;
+    const auto first_chunk_steps = std::max<size_t>(1, m_config.chunks[0] - 1);
+    const bool lookahead = depth > 1 && limit > first_chunk_steps;
+    if (lookahead) {
+        for (size_t level = 0; level < depth; ++level) {
+            const size_t group = leaf_group - level;
+            background.emplace(group, m_layers[group].get_compiled_model().create_infer_request());
+        }
+        background.emplace(depth - 1, m_layers[depth - 1].get_compiled_model().create_infer_request());
+    }
+    auto update_top = [&](Stage& request) {
+        ov::Tensor flat(ov::element::f32, {1, 1, summary.get_size()});
+        std::copy_n(summary.data<float>(), summary.get_size(), flat.data<float>());
+        context = stack(depth - 1, infer(m_graphs.at("pack"), {flat}), completed++, upper, request);
+        summary = empty;
+    };
+    struct Leaf {
+        ov::Tensor prediction;
+        Cache cache;
+    };
+    auto prepare_leaf = [&](size_t dirty, const ov::Tensor& initial, Cache cache, bool ahead) {
+        auto parent = dirty + 1 == depth ? context : reconstructed[dirty + 1];
+        for (size_t level = dirty + 1; level-- > 0;) {
+            const size_t group = leaf_group - level;
+            parent = reconstruct(level,
+                                 parent,
+                                 level ? pending[level] : initial,
+                                 level ? parents : cache,
+                                 ahead ? background.at(group) : m_layers[group]);
+            if (level) {
+                reconstructed[level] = parent;
+            }
+        }
+        return Leaf{parent, std::move(cache)};
+    };
+    auto next_leaf = [&](Cache prefix) {
+        size_t dirty = 1;
+        for (; dirty < depth; ++dirty) {
+            pending[dirty] = join({pending[dirty], reconstructed[dirty]});
+            if (dirty + 1 == depth) {
+                summary = join({summary, reconstructed[dirty]});
+            }
+            if (pending[dirty].get_shape()[1] < m_config.chunks[dirty]) {
+                break;
+            }
+            if (dirty + 1 == depth) {
+                update_top(background.at(depth - 1));
+            }
+            pending[dirty] = empty;
+            trim(parents.at(leaf_group - dirty));
+            if (dirty + 1 == depth) {
+                break;
+            }
+        }
+        return prepare_leaf(dirty, empty, std::move(prefix), true);
+    };
+
+    std::future<Leaf> upcoming;
+    Leaf leaf;
+    size_t remaining = first_chunk_steps;
+    bool chunk_start = true;
+    std::vector<int64_t> tokens;
+    for (size_t step = 0; step < limit; ++step) {
+        if (chunk_start) {
+            if (!step) {
+                leaf = prepare_leaf(depth - 1, anchor, {}, false);
+            } else if (depth == 1) {
+                trim(leaf.cache.at(leaf_group));
+                leaf = prepare_leaf(0, empty, std::move(leaf.cache), false);
+            } else {
+                leaf = upcoming.get();
+            }
+            if (lookahead && limit - step > remaining) {
+                auto prefix = leaf.cache;
+                trim(prefix.at(leaf_group));
+                upcoming = std::async(std::launch::async, next_leaf, std::move(prefix));
+            }
+        } else {
+            const auto past = leaf.cache.at(leaf_group)[0].get_shape()[3];
+            leaf.prediction = last(stack(leaf_group, consumed, past, leaf.cache, m_layers[leaf_group]));
+        }
+        const auto& prediction = leaf.prediction;
         const auto normalized = infer(m_graphs.at("norm"), {prediction});
         ov::Tensor hidden(ov::element::f32, normalized.get_shape());
         for (size_t i = 0; i < hidden.get_size(); ++i) {
@@ -604,29 +692,15 @@ std::vector<int64_t> PhotonASR::decode(const ov::Tensor& prompt,
         }
 
         consumed = m_finish ? m_finish.get_output_tensor(1) : infer(m_graphs.at("embed"), {ids});
-        auto child = consumed;
-        for (size_t level = 0; level < depth; ++level) {
-            dirty = level;
-            pending[level] = join({pending[level], child});
-            if (level + 1 == depth) {
-                summary = join({summary, reconstructed[level]});
+        chunk_start = --remaining == 0;
+        if (depth == 1) {
+            summary = join({summary, prediction});
+            if (chunk_start) {
+                update_top(m_layers[0]);
             }
-            if (pending[level].get_shape()[1] < m_config.chunks[level]) {
-                break;
-            }
-            if (level + 1 == depth) {
-                ov::Tensor flat(ov::element::f32, {1, 1, summary.get_size()});
-                std::copy_n(summary.data<float>(), summary.get_size(), flat.data<float>());
-                context = stack(level, infer(m_graphs.at("pack"), {flat}), completed++, upper);
-                summary = empty;
-            } else {
-                child = reconstructed[level + 1];
-            }
-            pending[level] = empty;
-            const size_t group = 2 * depth - 1 - level;
-            for (auto& state : local.at(group)) {
-                state = kv_range(state, 0, acoustic_length);
-            }
+        }
+        if (chunk_start) {
+            remaining = m_config.chunks[0];
         }
     }
     return tokens;
